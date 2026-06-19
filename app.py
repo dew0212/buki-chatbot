@@ -3,7 +3,8 @@ import anthropic
 import os
 
 app = Flask(__name__)
-client = anthropic.Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"))
+
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
 
 SYSTEM = """당신은 북부여성발전센터의 FAQ 안내 캐릭터 '부키'입니다.
 친절하고 부드러운 말투로 교육 관련 정보를 안내합니다. 반말 금지. 200자 이내로 간결하게 답하세요.
@@ -28,9 +29,31 @@ def home():
 @app.route("/webhook", methods=["POST"])
 def webhook():
     try:
-        data = request.get_json()
-        user_msg = data["userRequest"]["utterance"]
+        data = request.get_json(force=True, silent=True)
+        print("받은 데이터:", data)  # 로그 확인용
 
+        if not data:
+            return jsonify({
+                "version": "2.0",
+                "template": {
+                    "outputs": [{"simpleText": {"text": "데이터를 받지 못했어요."}}]
+                }
+            })
+
+        # 카카오 메시지 추출
+        user_msg = data.get("userRequest", {}).get("utterance", "")
+        print("사용자 메시지:", user_msg)
+
+        if not user_msg:
+            return jsonify({
+                "version": "2.0",
+                "template": {
+                    "outputs": [{"simpleText": {"text": "메시지를 인식하지 못했어요. 다시 입력해 주세요."}}]
+                }
+            })
+
+        # Anthropic API 호출
+        client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
         response = client.messages.create(
             model="claude-sonnet-4-6",
             max_tokens=500,
@@ -39,6 +62,7 @@ def webhook():
         )
 
         reply = response.content[0].text
+        print("부키 응답:", reply)
 
         return jsonify({
             "version": "2.0",
@@ -56,15 +80,16 @@ def webhook():
         })
 
     except Exception as e:
+        print("오류 발생:", str(e))
         return jsonify({
             "version": "2.0",
             "template": {
                 "outputs": [
-                    {"simpleText": {"text": "죄송해요, 일시적인 오류가 발생했어요. 잠시 후 다시 시도해 주세요."}}
+                    {"simpleText": {"text": "죄송해요, 잠시 후 다시 시도해 주세요."}}
                 ]
             }
         })
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
+    port = int(os.environ.get("PORT", 8080))
     app.run(host="0.0.0.0", port=port)
