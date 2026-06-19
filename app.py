@@ -1,65 +1,59 @@
 from flask import Flask, request, jsonify
 import anthropic
 import os
-import requests
-from bs4 import BeautifulSoup
-import threading
 
 app = Flask(__name__)
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
-BASE_URL = "https://bukbu.seoulwomanup.or.kr"
 
-# 캐시 (크롤링 결과 저장 - 매번 크롤링 안 해도 됨)
-cache = {}
+SYSTEM = """당신은 북부여성발전센터의 FAQ 안내 캐릭터 '부키'입니다.
+친절하고 부드러운 말투로 안내합니다. 반말 금지. 150자 이내로 답하세요.
 
-def fetch_page(url, timeout=3):
-    try:
-        if url in cache:
-            return cache[url]
-        res = requests.get(url, timeout=timeout, headers={"User-Agent": "Mozilla/5.0"})
-        soup = BeautifulSoup(res.text, "html.parser")
-        text = soup.get_text(separator="\n", strip=True)[:2000]
-        cache[url] = text
-        return text
-    except:
-        return ""
+[현재 모집 강좌 - 2026년 130기]
+1. AI기반 e커머스 쇼핑몰 창업과정 - 무료, 06.29~09.29, 월화목금 09:30~13:30
+2. AI플러스 직업상담실무자 - 무료, 06.23~09.01, 월화수목 09:30~13:30
+3. 사회복지서비스 실무전문가(2기) - 무료, 07.24~09.23, 월~금 09:30~13:30, 신청기간 ~07.10
+4. 쉽게 배우는 엑셀(기초) - 내일배움카드, 240,000원, 06.20~08.29, 토 09:30~13:30
+5. 컴퓨터활용능력2급 자격증(실기) - 내일배움카드, 288,000원, 06.27~09.19, 토 09:30~13:30
+6. 사회복지사 직종설명회 - 무료, 06.30 14:00~15:00, 신청 가능
+7. 컴퓨터기초 완전정복(주간) - 104,000원, 07.13~09.21, 월수 14:00~16:00, 7/17부터 신청
+8. 컴퓨터기초 완전정복(야간) - 104,000원, 07.13~09.21, 월수 19:00~21:00, 7/17부터 신청
+9. 스마트폰 기초에서 AI활용까지 - 84,000원, 07.10~09.18, 금 10:00~13:00, 7/17부터 신청
 
-def get_site_info(user_msg):
-    msg = user_msg
-    pages = []
+[수강신청 안내]
+- 신청: https://bukbu.seoulwomanup.or.kr/bukbu/edu/selectPageListEduProgram.do
+- 수강료: 신청 후 다음날까지 카드·계좌이체. 미납시 자동취소
+- 재료비·교재비: 개강일 현금 납부. 센터 현금수납 불가
+- 무통장입금: 신한은행 100-034-074954 (성함+과목코드 기재)
 
-    if any(k in msg for k in ["강좌","수업","프로그램","신청","모집","교육","과정","개강","일정","요일","시간","수강료","무료","내일배움","컴퓨터","엑셀","자격증","AI","스마트폰"]):
-        pages.append(fetch_page(f"{BASE_URL}/bukbu/edu/selectPageListEduProgram.do"))
+[환불]
+- 방법: 방문 또는 인터넷 신청 (전화 불가)
+- 개강 전: 전액 환불 / 개강 후: 기간 비례 부분환불
+- 처리: 매주 화요일
+- 절차: 로그인→마이페이지→현재수강내역→취소/환불
 
-    if any(k in msg for k in ["환불","취소","반환"]):
-        pages.append(fetch_page(f"{BASE_URL}/bukbu/common/cntnts/selectContents.do?cntnts_id=G0300004"))
+[대기신청]
+- 정원의 20%까지 대기 가능
+- 취소 발생시 순서대로 문자발송, 다음날까지 결제해야 확정
 
-    if any(k in msg for k in ["공지","안내","소식","새로운"]):
-        pages.append(fetch_page(f"{BASE_URL}/bukbu/common/bbs/selectPageListBBS.do?bbs_code=B0448"))
+[수료증]
+- 로그인→나의 수강정보에서 출력
+- 기준: 출석률 80% 이상
 
-    if any(k in msg for k in ["취업","구인","구직","일자리"]):
-        pages.append(fetch_page(f"{BASE_URL}/bukbu/job/selectPageListJobOffer.do"))
+[내일배움카드]
+- 정규교육·요양보호사 과정은 불가
+- 수강신청 페이지에서 [내일배움카드] 태그 강좌만 사용 가능
 
-    if not pages:
-        pages.append(fetch_page(f"{BASE_URL}/bukbu/main/main.do"))
+[우선순위 대상]
+국민기초생활보장수급자, 국가유공자, 저소득 한부모가족, 장애인, 실업급여 수급자, 차상위계층, 다둥이행복카드 소지자
+→ 신청 후 다음날까지 서류 제출 필요 (1층 교육팀 방문 또는 bukbuedu@seoulwomanup.or.kr)
 
-    return "\n\n".join(pages)[:3000]
+[센터 정보]
+- 주소: 서울특별시 노원구 동일로207길 50 (중계동)
+- 전화: 02-3399-7699
+- 팩스: 02-979-4433
+- 이메일: bukbu@seoulwomanup.or.kr
 
-SYSTEM_BASE = """당신은 북부여성발전센터의 FAQ 안내 캐릭터 '부키'입니다.
-친절하고 부드러운 말투로 교육 관련 정보를 안내합니다. 반말 금지. 150자 이내로 간결하게 답하세요.
-
-아래 홈페이지 최신 정보를 바탕으로 답변하세요.
-모르는 정보는 '☎ 02-3399-7699로 문의해 주세요'라고 안내하세요.
-
-[홈페이지 최신 정보]
-{site_info}
-
-[공식 FAQ]
-환불: 방문/인터넷 신청(전화 불가). 개강 전=전액, 개강 후=부분환불. 매주 화요일 처리.
-대기: 정원의 20%까지. 취소 시 순서대로 문자, 다음날까지 결제해야 확정.
-수강료: 신청 후 다음날까지 카드·계좌이체. 미납 시 자동취소.
-수료증: 로그인→나의 수강정보에서 출력. 출석률 80% 기준.
-내일배움카드: [내일배움카드] 태그 강좌만 가능."""
+모르는 정보는 '☎ 02-3399-7699로 문의해 주세요'라고 안내하세요."""
 
 @app.route("/", methods=["GET"])
 def home():
@@ -75,18 +69,11 @@ def webhook():
         user_msg = data.get("userRequest", {}).get("utterance", "")
         print("사용자 메시지:", user_msg)
 
-        if not user_msg:
-            return jsonify({"version": "2.0", "template": {"outputs": [{"simpleText": {"text": "메시지를 다시 입력해 주세요."}}]}})
-
-        # 크롤링 + AI 동시 처리
-        site_info = get_site_info(user_msg)
-        system_prompt = SYSTEM_BASE.format(site_info=site_info)
-
         client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
         response = client.messages.create(
-            model="claude-haiku-4-5-20251001",  # 빠른 모델로 교체
+            model="claude-haiku-4-5-20251001",
             max_tokens=300,
-            system=system_prompt,
+            system=SYSTEM,
             messages=[{"role": "user", "content": user_msg}]
         )
 
