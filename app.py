@@ -1,102 +1,506 @@
-from flask import Flask, request, jsonify
-import anthropic
 import os
+import json
+import uuid
+from datetime import datetime, timezone, timedelta
+
+from flask import Flask, request, jsonify
+from anthropic import Anthropic
+
+import gspread
+from google.oauth2.service_account import Credentials
+
 
 app = Flask(__name__)
-ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
 
-SYSTEM = """당신은 북부여성발전센터의 FAQ 안내 캐릭터 '부키'입니다.
-친절하고 부드러운 말투로 안내합니다. 반말 금지. 150자 이내로 답하세요.
+KST = timezone(timedelta(hours=9))
 
-[현재 모집 강좌 - 2026년 130기]
-1. AI기반 e커머스 쇼핑몰 창업과정 - 무료, 06.29~09.29, 월화목금 09:30~13:30
-2. AI플러스 직업상담실무자 - 무료, 06.23~09.01, 월화수목 09:30~13:30
-3. 사회복지서비스 실무전문가(2기) - 무료, 07.24~09.23, 월~금 09:30~13:30, 신청기간 ~07.10
-4. 쉽게 배우는 엑셀(기초) - 내일배움카드, 240,000원, 06.20~08.29, 토 09:30~13:30
-5. 컴퓨터활용능력2급 자격증(실기) - 내일배움카드, 288,000원, 06.27~09.19, 토 09:30~13:30
-6. 사회복지사 직종설명회 - 무료, 06.30 14:00~15:00, 신청 가능
-7. 컴퓨터기초 완전정복(주간) - 104,000원, 07.13~09.21, 월수 14:00~16:00, 7/17부터 신청
-8. 컴퓨터기초 완전정복(야간) - 104,000원, 07.13~09.21, 월수 19:00~21:00, 7/17부터 신청
-9. 스마트폰 기초에서 AI활용까지 - 84,000원, 07.10~09.18, 금 10:00~13:00, 7/17부터 신청
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
+ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-3-haiku-20240307")
 
-[수강신청 안내]
-- 신청: https://bukbu.seoulwomanup.or.kr/bukbu/edu/selectPageListEduProgram.do
-- 수강료: 신청 후 다음날까지 카드·계좌이체. 미납시 자동취소
-- 재료비·교재비: 개강일 현금 납부. 센터 현금수납 불가
-- 무통장입금: 신한은행 100-034-074954 (성함+과목코드 기재)
+GOOGLE_SHEET_ID = os.getenv("GOOGLE_SHEET_ID")
+GOOGLE_SERVICE_ACCOUNT_JSON = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
 
-[환불]
-- 방법: 방문 또는 인터넷 신청 (전화 불가)
-- 개강 전: 전액 환불 / 개강 후: 기간 비례 부분환불
-- 처리: 매주 화요일
-- 절차: 로그인→마이페이지→현재수강내역→취소/환불
 
-[대기신청]
-- 정원의 20%까지 대기 가능
-- 취소 발생시 순서대로 문자발송, 다음날까지 결제해야 확정
+SHEET_HEADERS = {
+    "ChatLogs": [
+        "logId",
+        "userKey",
+        "question",
+        "intent",
+        "tags",
+        "score",
+        "createdAt",
+    ],
+    "UserProfiles": [
+        "userKey",
+        "interests",
+        "interestScores",
+        "lastQuestion",
+        "lastQuestionAt",
+        "receiveKakao",
+        "blocked",
+    ],
+    "Notices": [
+        "noticeId",
+        "title",
+        "content",
+        "tags",
+        "linkUrl",
+        "imageUrl",
+        "status",
+        "createdAt",
+        "sendAt",
+    ],
+    "SendLogs": [
+        "sendId",
+        "noticeId",
+        "userKey",
+        "status",
+        "sentAt",
+        "errorMessage",
+    ],
+}
 
-[수료증]
-- 로그인→나의 수강정보에서 출력
-- 기준: 출석률 80% 이상
 
-[내일배움카드]
-- 정규교육·요양보호사 과정은 불가
-- 수강신청 페이지에서 [내일배움카드] 태그 강좌만 사용 가능
+def now_kst():
+    return datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
 
-[우선순위 대상]
-국민기초생활보장수급자, 국가유공자, 저소득 한부모가족, 장애인, 실업급여 수급자, 차상위계층, 다둥이행복카드 소지자
-→ 신청 후 다음날까지 서류 제출 필요 (1층 교육팀 방문 또는 bukbuedu@seoulwomanup.or.kr)
 
-[센터 정보]
-- 주소: 서울특별시 노원구 동일로207길 50 (중계동)
-- 전화: 02-3399-7699
-- 팩스: 02-979-4433
-- 이메일: bukbu@seoulwomanup.or.kr
+def get_anthropic_client():
+    if not ANTHROPIC_API_KEY:
+        raise ValueError("ANTHROPIC_API_KEY가 Railway Variables에 없습니다.")
+    return Anthropic(api_key=ANTHROPIC_API_KEY)
 
-모르는 정보는 '☎ 02-3399-7699로 문의해 주세요'라고 안내하세요."""
+
+def get_google_client():
+    if not GOOGLE_SHEET_ID:
+        raise ValueError("GOOGLE_SHEET_ID가 Railway Variables에 없습니다.")
+
+    if not GOOGLE_SERVICE_ACCOUNT_JSON:
+        raise ValueError("GOOGLE_SERVICE_ACCOUNT_JSON이 Railway Variables에 없습니다.")
+
+    try:
+        service_account_info = json.loads(GOOGLE_SERVICE_ACCOUNT_JSON)
+    except json.JSONDecodeError:
+        raise ValueError("GOOGLE_SERVICE_ACCOUNT_JSON 형식이 올바른 JSON이 아닙니다.")
+
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+    ]
+
+    credentials = Credentials.from_service_account_info(
+        service_account_info,
+        scopes=scopes,
+    )
+
+    return gspread.authorize(credentials)
+
+
+def get_spreadsheet():
+    gc = get_google_client()
+    return gc.open_by_key(GOOGLE_SHEET_ID)
+
+
+def ensure_worksheets():
+    spreadsheet = get_spreadsheet()
+    existing_sheet_names = [ws.title for ws in spreadsheet.worksheets()]
+
+    for sheet_name, headers in SHEET_HEADERS.items():
+        if sheet_name not in existing_sheet_names:
+            worksheet = spreadsheet.add_worksheet(
+                title=sheet_name,
+                rows=1000,
+                cols=len(headers),
+            )
+            worksheet.append_row(headers)
+        else:
+            worksheet = spreadsheet.worksheet(sheet_name)
+            first_row = worksheet.row_values(1)
+            if first_row != headers:
+                worksheet.clear()
+                worksheet.append_row(headers)
+
+    return spreadsheet
+
+
+def get_worksheet(sheet_name):
+    spreadsheet = ensure_worksheets()
+    return spreadsheet.worksheet(sheet_name)
+
+
+def extract_kakao_data(payload):
+    """
+    카카오 오픈빌더 스킬 요청에서 사용자 질문과 사용자 식별값을 추출합니다.
+    """
+
+    user_request = payload.get("userRequest", {})
+    utterance = user_request.get("utterance", "").strip()
+
+    user = user_request.get("user", {})
+    user_id = user.get("id")
+
+    if not user_id:
+        user_id = payload.get("bot", {}).get("id", "unknown_user")
+
+    if not utterance:
+        utterance = "질문 내용 없음"
+
+    return user_id, utterance
+
+
+def safe_json_parse(text):
+    """
+    Claude 응답에서 JSON만 안전하게 추출합니다.
+    """
+
+    if not text:
+        return None
+
+    text = text.strip()
+
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+
+    start = text.find("{")
+    end = text.rfind("}")
+
+    if start != -1 and end != -1 and end > start:
+        json_text = text[start : end + 1]
+        try:
+            return json.loads(json_text)
+        except json.JSONDecodeError:
+            return None
+
+    return None
+
+
+def analyze_question_with_claude(question):
+    """
+    사용자 질문을 기반으로 답변, 의도, 관심사 태그, 관심도 점수를 생성합니다.
+    """
+
+    client = get_anthropic_client()
+
+    system_prompt = """
+너는 북부여성발전센터의 카카오톡 챗봇 '부키'다.
+사용자의 질문에 친절하고 간결하게 답변하면서, 동시에 사용자의 관심사를 분석해야 한다.
+
+반드시 아래 JSON 형식으로만 답변한다.
+마크다운, 설명문, 코드블록은 절대 넣지 않는다.
+
+{
+  "reply": "사용자에게 보낼 카카오톡 답변",
+  "intent": "질문의 의도",
+  "tags": ["관심사태그1", "관심사태그2"],
+  "score": 1
+}
+
+관심사 태그 후보:
+- 교육모집
+- AI교육
+- 디지털교육
+- 디자인
+- 마케팅
+- 취업지원
+- 창업지원
+- 자격증
+- 포트폴리오
+- 상담
+- 세미나
+- 특강
+- 수강신청
+- 일정문의
+- 장소문의
+- 비용문의
+- 주말수업
+- 야간수업
+- 센터소식
+- 기타
+
+score 기준:
+- 1점: 가벼운 문의
+- 2점: 관련성이 분명한 문의
+- 3점: 수강, 신청, 일정, 비용 등 실제 행동 가능성이 높은 문의
+
+주의:
+- 정확한 개강일, 비용, 모집 여부를 모르면 지어내지 말고 확인이 필요하다고 답한다.
+- 답변은 너무 길게 쓰지 않는다.
+- 답변은 공공기관 챗봇처럼 신뢰감 있게 쓴다.
+- 사용자가 불편함을 표현하면 사과하고 필요한 안내를 한다.
+"""
+
+    user_prompt = f"""
+사용자 질문:
+{question}
+"""
+
+    response = client.messages.create(
+        model=ANTHROPIC_MODEL,
+        max_tokens=700,
+        temperature=0.2,
+        system=system_prompt,
+        messages=[
+            {
+                "role": "user",
+                "content": user_prompt,
+            }
+        ],
+    )
+
+    text = response.content[0].text
+    parsed = safe_json_parse(text)
+
+    if not parsed:
+        return {
+            "reply": "문의 내용을 확인했어요. 정확한 안내를 위해 센터의 최신 공지나 담당자 확인이 필요할 수 있습니다.",
+            "intent": "분류 실패",
+            "tags": ["기타"],
+            "score": 1,
+        }
+
+    reply = parsed.get("reply", "").strip()
+    intent = parsed.get("intent", "기타").strip()
+    tags = parsed.get("tags", ["기타"])
+    score = parsed.get("score", 1)
+
+    if not isinstance(tags, list):
+        tags = ["기타"]
+
+    tags = [str(tag).strip() for tag in tags if str(tag).strip()]
+    if not tags:
+        tags = ["기타"]
+
+    try:
+        score = int(score)
+    except Exception:
+        score = 1
+
+    score = max(1, min(score, 3))
+
+    if not reply:
+        reply = "문의 내용을 확인했어요. 관련 안내를 확인해드릴게요."
+
+    return {
+        "reply": reply,
+        "intent": intent,
+        "tags": tags,
+        "score": score,
+    }
+
+
+def append_chat_log(user_key, question, intent, tags, score):
+    worksheet = get_worksheet("ChatLogs")
+
+    log_id = f"log_{uuid.uuid4().hex[:12]}"
+    created_at = now_kst()
+
+    worksheet.append_row(
+        [
+            log_id,
+            user_key,
+            question,
+            intent,
+            ",".join(tags),
+            score,
+            created_at,
+        ]
+    )
+
+
+def parse_interest_scores(raw_value):
+    if not raw_value:
+        return {}
+
+    try:
+        data = json.loads(raw_value)
+        if isinstance(data, dict):
+            return data
+        return {}
+    except Exception:
+        return {}
+
+
+def update_user_profile(user_key, question, tags, score):
+    worksheet = get_worksheet("UserProfiles")
+    records = worksheet.get_all_records()
+
+    found_row_index = None
+    found_record = None
+
+    for index, record in enumerate(records, start=2):
+        if str(record.get("userKey")) == str(user_key):
+            found_row_index = index
+            found_record = record
+            break
+
+    current_time = now_kst()
+
+    if found_row_index is None:
+        interest_scores = {}
+
+        for tag in tags:
+            interest_scores[tag] = interest_scores.get(tag, 0) + score
+
+        interests = ",".join(sorted(interest_scores.keys()))
+
+        worksheet.append_row(
+            [
+                user_key,
+                interests,
+                json.dumps(interest_scores, ensure_ascii=False),
+                question,
+                current_time,
+                "Y",
+                "N",
+            ]
+        )
+        return
+
+    interest_scores = parse_interest_scores(found_record.get("interestScores", ""))
+
+    for tag in tags:
+        interest_scores[tag] = int(interest_scores.get(tag, 0)) + score
+
+    sorted_interests = sorted(
+        interest_scores.keys(),
+        key=lambda key: interest_scores[key],
+        reverse=True,
+    )
+
+    interests = ",".join(sorted_interests)
+
+    receive_kakao = found_record.get("receiveKakao", "Y") or "Y"
+    blocked = found_record.get("blocked", "N") or "N"
+
+    worksheet.update(
+        f"A{found_row_index}:G{found_row_index}",
+        [
+            [
+                user_key,
+                interests,
+                json.dumps(interest_scores, ensure_ascii=False),
+                question,
+                current_time,
+                receive_kakao,
+                blocked,
+            ]
+        ],
+    )
+
+
+def kakao_simple_text_response(text):
+    if not text:
+        text = "문의 내용을 확인했어요."
+
+    if len(text) > 900:
+        text = text[:900] + "..."
+
+    return jsonify(
+        {
+            "version": "2.0",
+            "template": {
+                "outputs": [
+                    {
+                        "simpleText": {
+                            "text": text,
+                        }
+                    }
+                ],
+                "quickReplies": [
+                    {
+                        "label": "최신 안내 보기",
+                        "action": "message",
+                        "messageText": "최신 안내 보여줘",
+                    },
+                    {
+                        "label": "수강신청 문의",
+                        "action": "message",
+                        "messageText": "수강신청은 어떻게 하나요?",
+                    },
+                    {
+                        "label": "취업지원 문의",
+                        "action": "message",
+                        "messageText": "취업지원 프로그램이 있나요?",
+                    },
+                ],
+            },
+        }
+    )
+
 
 @app.route("/", methods=["GET"])
 def home():
-    return "부키 챗봇 서버 정상 동작 중 ✅"
+    return jsonify(
+        {
+            "status": "ok",
+            "message": "Buki chatbot server is running.",
+        }
+    )
+
+
+@app.route("/health", methods=["GET"])
+def health():
+    return jsonify(
+        {
+            "status": "ok",
+            "time": now_kst(),
+        }
+    )
+
+
+@app.route("/setup-sheets", methods=["GET"])
+def setup_sheets():
+    try:
+        ensure_worksheets()
+        return jsonify(
+            {
+                "status": "ok",
+                "message": "Google Sheets setup completed.",
+            }
+        )
+    except Exception as e:
+        return jsonify(
+            {
+                "status": "error",
+                "message": str(e),
+            }
+        ), 500
+
 
 @app.route("/webhook", methods=["POST"])
 def webhook():
     try:
-        data = request.get_json(force=True, silent=True)
-        if not data:
-            return jsonify({"version": "2.0", "template": {"outputs": [{"simpleText": {"text": "데이터를 받지 못했어요."}}]}})
+        payload = request.get_json(force=True)
+        user_key, question = extract_kakao_data(payload)
 
-        user_msg = data.get("userRequest", {}).get("utterance", "")
-        print("사용자 메시지:", user_msg)
+        analysis = analyze_question_with_claude(question)
 
-        client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-        response = client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=300,
-            system=SYSTEM,
-            messages=[{"role": "user", "content": user_msg}]
+        append_chat_log(
+            user_key=user_key,
+            question=question,
+            intent=analysis["intent"],
+            tags=analysis["tags"],
+            score=analysis["score"],
         )
 
-        reply = response.content[0].text
-        print("부키 응답:", reply)
+        update_user_profile(
+            user_key=user_key,
+            question=question,
+            tags=analysis["tags"],
+            score=analysis["score"],
+        )
 
-        return jsonify({
-            "version": "2.0",
-            "template": {
-                "outputs": [{"simpleText": {"text": reply}}],
-                "quickReplies": [
-                    {"label": "📚 현재 강좌", "action": "message", "messageText": "지금 신청 가능한 강좌가 뭐가 있나요?"},
-                    {"label": "💳 내일배움카드", "action": "message", "messageText": "내일배움카드 사용 가능한 강좌는요?"},
-                    {"label": "↩ 환불 규정", "action": "message", "messageText": "환불 신청은 어떻게 하나요?"},
-                    {"label": "📄 수료증 발급", "action": "message", "messageText": "수료증은 어떻게 발급받나요?"}
-                ]
-            }
-        })
+        return kakao_simple_text_response(analysis["reply"])
 
     except Exception as e:
-        print("오류 발생:", str(e))
-        return jsonify({"version": "2.0", "template": {"outputs": [{"simpleText": {"text": "죄송해요, 잠시 후 다시 시도해 주세요. ☎ 02-3399-7699"}}]}})
+        print("WEBHOOK ERROR:", str(e))
+
+        return kakao_simple_text_response(
+            "죄송해요. 지금은 답변 처리 중 문제가 발생했어요. 잠시 후 다시 시도해주세요."
+        )
+
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 8080))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
