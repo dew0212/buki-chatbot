@@ -1,6 +1,7 @@
 import os
 import json
 import uuid
+import threading
 from datetime import datetime, timezone, timedelta
 
 from flask import Flask, request, jsonify
@@ -15,7 +16,7 @@ app = Flask(__name__)
 KST = timezone(timedelta(hours=9))
 
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
-ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-3-haiku-20240307")
+ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001")
 
 GOOGLE_SHEET_ID = os.getenv("GOOGLE_SHEET_ID")
 GOOGLE_SERVICE_ACCOUNT_JSON = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
@@ -97,13 +98,13 @@ def get_google_client():
 
 
 def get_spreadsheet():
-    gc = get_google_client()
-    return gc.open_by_key(GOOGLE_SHEET_ID)
+    google_client = get_google_client()
+    return google_client.open_by_key(GOOGLE_SHEET_ID)
 
 
 def ensure_worksheets():
     spreadsheet = get_spreadsheet()
-    existing_sheet_names = [ws.title for ws in spreadsheet.worksheets()]
+    existing_sheet_names = [worksheet.title for worksheet in spreadsheet.worksheets()]
 
     for sheet_name, headers in SHEET_HEADERS.items():
         if sheet_name not in existing_sheet_names:
@@ -116,6 +117,7 @@ def ensure_worksheets():
         else:
             worksheet = spreadsheet.worksheet(sheet_name)
             first_row = worksheet.row_values(1)
+
             if first_row != headers:
                 worksheet.clear()
                 worksheet.append_row(headers)
@@ -124,8 +126,23 @@ def ensure_worksheets():
 
 
 def get_worksheet(sheet_name):
-    spreadsheet = ensure_worksheets()
-    return spreadsheet.worksheet(sheet_name)
+    spreadsheet = get_spreadsheet()
+
+    try:
+        worksheet = spreadsheet.worksheet(sheet_name)
+    except gspread.WorksheetNotFound:
+        headers = SHEET_HEADERS.get(sheet_name)
+        if not headers:
+            raise ValueError(f"{sheet_name} 시트 헤더 정보가 없습니다.")
+
+        worksheet = spreadsheet.add_worksheet(
+            title=sheet_name,
+            rows=1000,
+            cols=len(headers),
+        )
+        worksheet.append_row(headers)
+
+    return worksheet
 
 
 def extract_kakao_data(payload):
@@ -174,6 +191,61 @@ def safe_json_parse(text):
             return None
 
     return None
+
+
+def fallback_keyword_analysis(question):
+    """
+    Claude 분석 실패 시에도 시트 저장이 되도록 간단한 키워드 기반 분석을 합니다.
+    """
+
+    tags = []
+    intent = "일반 문의"
+    score = 1
+
+    keyword_rules = [
+        (["ai", "인공지능", "챗gpt", "chatgpt", "생성형"], "AI교육"),
+        (["디지털", "컴퓨터", "온라인", "it"], "디지털교육"),
+        (["디자인", "포토샵", "일러스트", "편집", "카드뉴스"], "디자인"),
+        (["마케팅", "sns", "인스타", "광고", "홍보"], "마케팅"),
+        (["취업", "이력서", "면접", "구직"], "취업지원"),
+        (["창업", "사업", "브랜드"], "창업지원"),
+        (["자격증", "시험", "수료증"], "자격증"),
+        (["포트폴리오", "포폴"], "포트폴리오"),
+        (["상담", "문의"], "상담"),
+        (["세미나"], "세미나"),
+        (["특강"], "특강"),
+        (["신청", "접수", "수강"], "수강신청"),
+        (["언제", "일정", "날짜", "개강", "시간"], "일정문의"),
+        (["장소", "어디"], "장소문의"),
+        (["비용", "가격", "수강료", "무료"], "비용문의"),
+        (["주말", "토요일", "일요일"], "주말수업"),
+        (["야간", "저녁"], "야간수업"),
+    ]
+
+    lower_question = question.lower()
+
+    for keywords, tag in keyword_rules:
+        for keyword in keywords:
+            if keyword in lower_question:
+                tags.append(tag)
+                break
+
+    if not tags:
+        tags = ["기타"]
+
+    if any(tag in tags for tag in ["수강신청", "일정문의", "비용문의"]):
+        intent = "수강 관련 문의"
+        score = 3
+    elif len(tags) >= 2:
+        intent = "교육 관심 문의"
+        score = 2
+
+    return {
+        "reply": "문의 내용을 확인했어요. 관련 안내를 확인해드릴게요.",
+        "intent": intent,
+        "tags": list(dict.fromkeys(tags)),
+        "score": score,
+    }
 
 
 def analyze_question_with_claude(question):
@@ -253,12 +325,7 @@ score 기준:
     parsed = safe_json_parse(text)
 
     if not parsed:
-        return {
-            "reply": "문의 내용을 확인했어요. 정확한 안내를 위해 센터의 최신 공지나 담당자 확인이 필요할 수 있습니다.",
-            "intent": "분류 실패",
-            "tags": ["기타"],
-            "score": 1,
-        }
+        return fallback_keyword_analysis(question)
 
     reply = parsed.get("reply", "").strip()
     intent = parsed.get("intent", "기타").strip()
@@ -269,6 +336,7 @@ score 기준:
         tags = ["기타"]
 
     tags = [str(tag).strip() for tag in tags if str(tag).strip()]
+
     if not tags:
         tags = ["기타"]
 
@@ -390,6 +458,48 @@ def update_user_profile(user_key, question, tags, score):
     )
 
 
+def process_question_background(user_key, question):
+    """
+    카카오톡 응답 이후 백그라운드에서 관심사 분석과 시트 저장을 처리합니다.
+    """
+
+    try:
+        try:
+            analysis = analyze_question_with_claude(question)
+        except Exception as claude_error:
+            print("CLAUDE ANALYSIS ERROR:", str(claude_error))
+            analysis = fallback_keyword_analysis(question)
+
+        append_chat_log(
+            user_key=user_key,
+            question=question,
+            intent=analysis["intent"],
+            tags=analysis["tags"],
+            score=analysis["score"],
+        )
+
+        update_user_profile(
+            user_key=user_key,
+            question=question,
+            tags=analysis["tags"],
+            score=analysis["score"],
+        )
+
+        print(
+            "BACKGROUND SAVE SUCCESS:",
+            {
+                "user_key": user_key,
+                "question": question,
+                "intent": analysis["intent"],
+                "tags": analysis["tags"],
+                "score": analysis["score"],
+            },
+        )
+
+    except Exception as error:
+        print("BACKGROUND SAVE ERROR:", str(error))
+
+
 def kakao_simple_text_response(text):
     if not text:
         text = "문의 내용을 확인했어요."
@@ -460,47 +570,62 @@ def setup_sheets():
                 "message": "Google Sheets setup completed.",
             }
         )
-    except Exception as e:
+    except Exception as error:
+        print("SETUP_SHEETS ERROR:", str(error))
         return jsonify(
             {
                 "status": "error",
-                "message": str(e),
+                "message": str(error) if str(error) else "Unknown error",
             }
         ), 500
 
 
 @app.route("/webhook", methods=["POST"])
 def webhook():
+    """
+    카카오 오픈빌더 스킬 엔드포인트입니다.
+
+    중요:
+    카카오 스킬은 응답이 늦으면 연결 오류가 나기 때문에
+    먼저 빠른 응답을 반환하고, 분석/저장은 백그라운드에서 처리합니다.
+    """
+
     try:
         payload = request.get_json(force=True)
         user_key, question = extract_kakao_data(payload)
 
-        analysis = analyze_question_with_claude(question)
-
-        append_chat_log(
-            user_key=user_key,
-            question=question,
-            intent=analysis["intent"],
-            tags=analysis["tags"],
-            score=analysis["score"],
+        print(
+            "WEBHOOK RECEIVED:",
+            {
+                "user_key": user_key,
+                "question": question,
+            },
         )
 
-        update_user_profile(
-            user_key=user_key,
-            question=question,
-            tags=analysis["tags"],
-            score=analysis["score"],
+        thread = threading.Thread(
+            target=process_question_background,
+            args=(user_key, question),
+        )
+        thread.daemon = True
+        thread.start()
+
+        quick_reply = (
+            "문의 내용을 확인했어요.\n"
+            "관련 안내를 확인해드릴게요.\n\n"
+            "정확한 모집 일정, 비용, 신청 가능 여부는 센터의 최신 공지 기준으로 안내될 수 있어요."
         )
 
-        return kakao_simple_text_response(analysis["reply"])
+        return kakao_simple_text_response(quick_reply)
 
-    except Exception as e:
-        print("WEBHOOK ERROR:", str(e))
-
+    except Exception as error:
+        print("WEBHOOK ERROR:", str(error))
         return kakao_simple_text_response(
             "죄송해요. 지금은 답변 처리 중 문제가 발생했어요. 잠시 후 다시 시도해주세요."
         )
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 8080)),
+    )
