@@ -1,5 +1,5 @@
 flask
-anthropic
 gunicorn
-requests
-beautifulsoup4
+anthropic
+gspread
+google-auth
